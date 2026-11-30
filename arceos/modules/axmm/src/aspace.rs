@@ -1,5 +1,9 @@
 use core::fmt;
 
+use crate::backend::Backend;
+use crate::mapping_err_to_ax_err;
+use crate::paging_err_to_ax_err;
+use alloc::vec::Vec;
 use axerrno::{ax_err, AxError, AxResult};
 use axhal::{
     mem::phys_to_virt,
@@ -9,10 +13,6 @@ use memory_addr::{
     is_aligned_4k, pa, MemoryAddr, PageIter4K, PhysAddr, VirtAddr, VirtAddrRange, PAGE_SIZE_4K,
 };
 use memory_set::{MemoryArea, MemorySet};
-use crate::backend::Backend;
-use crate::paging_err_to_ax_err;
-use crate::mapping_err_to_ax_err;
-use alloc::vec::Vec;
 
 /// The virtual memory address space.
 pub struct AddrSpace {
@@ -89,6 +89,14 @@ impl AddrSpace {
         limit: VirtAddrRange,
     ) -> Option<VirtAddr> {
         self.areas.find_free_area(hint, size, limit)
+    }
+
+    /// Find a free range for a mapping that cannot start at the null page.
+    pub fn find_free_user_area(&self, hint: VirtAddr, size: usize) -> Option<VirtAddr> {
+        let base = self.base().max(VirtAddr::from(PAGE_SIZE_4K));
+        let limit = VirtAddrRange::new(base, self.end());
+        self.find_free_area(hint.max(base), size, limit)
+            .or_else(|| self.find_free_area(base, size, limit))
     }
 
     /// Add a new linear mapping.

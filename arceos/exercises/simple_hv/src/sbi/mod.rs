@@ -12,7 +12,7 @@ use dbcn::DebugConsoleFunction;
 pub use pmu::PmuFunction;
 pub use rfnc::RemoteFenceFunction;
 use sbi_spec;
-pub use srst::ResetFunction;
+pub use srst::{ResetFunction, ResetType};
 
 pub const SBI_SUCCESS: usize = 0;
 pub const SBI_ERR_FAILUER: isize = -1;

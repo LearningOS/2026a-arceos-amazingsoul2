@@ -1,13 +1,17 @@
 #![allow(dead_code)]
 
-use core::ffi::{c_void, c_char, c_int};
+use arceos_posix_api as api;
+use axerrno::LinuxError;
 use axhal::arch::TrapFrame;
 use axhal::trap::{register_trap_handler, SYSCALL};
-use axerrno::LinuxError;
+use axhal::{
+    mem::{MemoryAddr, VirtAddr, PAGE_SIZE_4K},
+    paging::MappingFlags,
+};
 use axtask::current;
 use axtask::TaskExtRef;
-use axhal::paging::MappingFlags;
-use arceos_posix_api as api;
+use core::cmp::min;
+use core::ffi::{c_char, c_int, c_void};
 
 const SYS_IOCTL: usize = 29;
 const SYS_OPENAT: usize = 56;
@@ -100,9 +104,14 @@ bitflags::bitflags! {
 fn handle_syscall(tf: &TrapFrame, syscall_num: usize) -> isize {
     ax_println!("handle_syscall [{}] ...", syscall_num);
     let ret = match syscall_num {
-         SYS_IOCTL => sys_ioctl(tf.arg0() as _, tf.arg1() as _, tf.arg2() as _) as _,
+        SYS_IOCTL => sys_ioctl(tf.arg0() as _, tf.arg1() as _, tf.arg2() as _) as _,
         SYS_SET_TID_ADDRESS => sys_set_tid_address(tf.arg0() as _),
-        SYS_OPENAT => sys_openat(tf.arg0() as _, tf.arg1() as _, tf.arg2() as _, tf.arg3() as _),
+        SYS_OPENAT => sys_openat(
+            tf.arg0() as _,
+            tf.arg1() as _,
+            tf.arg2() as _,
+            tf.arg3() as _,
+        ),
         SYS_CLOSE => sys_close(tf.arg0() as _),
         SYS_READ => sys_read(tf.arg0() as _, tf.arg1() as _, tf.arg2() as _),
         SYS_WRITE => sys_write(tf.arg0() as _, tf.arg1() as _, tf.arg2() as _),
@@ -110,11 +119,11 @@ fn handle_syscall(tf: &TrapFrame, syscall_num: usize) -> isize {
         SYS_EXIT_GROUP => {
             ax_println!("[SYS_EXIT_GROUP]: system is exiting ..");
             axtask::exit(tf.arg0() as _)
-        },
+        }
         SYS_EXIT => {
             ax_println!("[SYS_EXIT]: system is exiting ..");
             axtask::exit(tf.arg0() as _)
-        },
+        }
         SYS_MMAP => sys_mmap(
             tf.arg0() as _,
             tf.arg1() as _,
@@ -131,16 +140,75 @@ fn handle_syscall(tf: &TrapFrame, syscall_num: usize) -> isize {
     ret
 }
 
-#[allow(unused_variables)]
 fn sys_mmap(
     addr: *mut usize,
     length: usize,
     prot: i32,
     flags: i32,
     fd: i32,
-    _offset: isize,
+    offset: isize,
 ) -> isize {
-    unimplemented!("no sys_mmap!");
+    syscall_body!(sys_mmap, {
+        let prot = MmapProt::from_bits(prot).ok_or(LinuxError::EINVAL)?;
+        let flags = MmapFlags::from_bits(flags).ok_or(LinuxError::EINVAL)?;
+        if length == 0 || offset < 0 || offset as usize % PAGE_SIZE_4K != 0 || prot.is_empty() {
+            return Err(LinuxError::EINVAL);
+        }
+        if !flags.contains(MmapFlags::MAP_PRIVATE)
+            || flags.intersects(MmapFlags::MAP_FIXED | MmapFlags::MAP_SHARED)
+        {
+            return Err(LinuxError::EOPNOTSUPP);
+        }
+        let size = length
+            .checked_add(PAGE_SIZE_4K - 1)
+            .ok_or(LinuxError::ENOMEM)?
+            & !(PAGE_SIZE_4K - 1);
+        let mut permissions = MappingFlags::from(prot);
+        if permissions.contains(MappingFlags::WRITE) {
+            permissions |= MappingFlags::READ;
+        }
+        let anonymous = flags.contains(MmapFlags::MAP_ANONYMOUS);
+        let mut buffer = [0; PAGE_SIZE_4K];
+        let initial = if anonymous {
+            0
+        } else {
+            api::read_file_at(fd, offset as u64, &mut buffer[..min(length, PAGE_SIZE_4K)])?
+        };
+        let task = current();
+        let mut aspace = task.task_ext().aspace.lock();
+        let hint = VirtAddr::from_usize(addr as usize).align_down_4k();
+        let base = aspace
+            .find_free_user_area(hint, size)
+            .ok_or(LinuxError::ENOMEM)?;
+        aspace.map_alloc(base, size, permissions, true)?;
+        if !anonymous {
+            let populate = (|| -> axerrno::LinuxResult<()> {
+                let mut copied = initial;
+                aspace.write(base, &buffer[..initial])?;
+                while copied < length && copied > 0 {
+                    let position = (offset as u64)
+                        .checked_add(copied as u64)
+                        .ok_or(LinuxError::EOVERFLOW)?;
+                    let count = api::read_file_at(
+                        fd,
+                        position,
+                        &mut buffer[..min(length - copied, PAGE_SIZE_4K)],
+                    )?;
+                    if count == 0 {
+                        break;
+                    }
+                    aspace.write(base + copied, &buffer[..count])?;
+                    copied += count;
+                }
+                Ok(())
+            })();
+            if let Err(error) = populate {
+                aspace.unmap(base, size)?;
+                return Err(error);
+            }
+        }
+        Ok(base.as_usize())
+    })
 }
 
 fn sys_openat(dfd: c_int, fname: *const c_char, flags: c_int, mode: api::ctypes::mode_t) -> isize {

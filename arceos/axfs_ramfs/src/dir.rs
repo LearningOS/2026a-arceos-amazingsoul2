@@ -165,6 +165,50 @@ impl VfsNodeOps for DirNode {
         }
     }
 
+    fn rename(&self, src: &str, dst: &str) -> VfsResult {
+        let (src_parent, src_name) = src
+            .trim_matches('/')
+            .rsplit_once('/')
+            .unwrap_or(("", src.trim_matches('/')));
+        let (dst_parent, dst_name) = dst
+            .trim_matches('/')
+            .rsplit_once('/')
+            .unwrap_or(("", dst.trim_matches('/')));
+        if src_parent != dst_parent
+            || ["", ".", ".."].contains(&src_name)
+            || ["", ".", ".."].contains(&dst_name)
+        {
+            return Err(VfsError::InvalidInput);
+        }
+        if !src_parent.is_empty() {
+            return self
+                .this
+                .upgrade()
+                .ok_or(VfsError::NotFound)?
+                .lookup(src_parent)?
+                .rename(src_name, dst_name);
+        }
+        let mut children = self.children.write();
+        let source = children.get(src_name).ok_or(VfsError::NotFound)?;
+        if src_name == dst_name {
+            return Ok(());
+        }
+        if let Some(target) = children.get(dst_name) {
+            let source_dir = source.as_any().is::<DirNode>();
+            match target.as_any().downcast_ref::<DirNode>() {
+                Some(_) if !source_dir => return Err(VfsError::IsADirectory),
+                Some(dir) if !dir.children.read().is_empty() => {
+                    return Err(VfsError::DirectoryNotEmpty)
+                }
+                None if source_dir => return Err(VfsError::NotADirectory),
+                _ => {}
+            }
+        }
+        let source = children.remove(src_name).ok_or(VfsError::NotFound)?;
+        children.insert(dst_name.into(), source);
+        Ok(())
+    }
+
     axfs_vfs::impl_vfs_dir_default! {}
 }
 
